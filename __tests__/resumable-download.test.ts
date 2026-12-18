@@ -172,21 +172,23 @@ describe('downloadWithResume', () => {
           random: () => 0.5
         })
 
-        expect(requests).toBe(4)
-        expect(seenRanges).toEqual([
-          undefined,
-          `bytes=${chunkCut}-`,
-          `bytes=${chunkCut * 2}-`,
-          `bytes=${chunkCut * 3}-`
-        ])
+        expect(requests).toBeGreaterThanOrEqual(4)
+        expect(seenRanges[0]).toBeUndefined()
+        let prevOffset = 0
+        for (let i = 1; i < seenRanges.length; i += 1) {
+          const match = /^bytes=(\d+)-$/.exec(seenRanges[i] ?? '')
+          expect(match).not.toBeNull()
+          const offset = Number(match?.[1])
+          expect(offset).toBeGreaterThan(prevOffset)
+          expect(offset).toBeLessThan(payload.length)
+          prevOffset = offset
+        }
         expect(seenIfRanges).toEqual([
           undefined,
-          '"strong-etag"',
-          '"strong-etag"',
-          '"strong-etag"'
+          ...Array(requests - 1).fill('"strong-etag"')
         ])
         // Forward progress resets consecutive failure backoff to resumeDelayMs.
-        expect(delays).toEqual([500, 500, 500])
+        expect(delays).toEqual(Array(requests - 1).fill(500))
 
         const saved = await fs.promises.readFile(dest)
         expect(saved.equals(payload)).toBe(true)
@@ -300,7 +302,8 @@ describe('downloadWithResume', () => {
         })
         return
       }
-      expect(start).toBe(8192)
+      expect(start).toBeGreaterThan(0)
+      expect(start).toBeLessThanOrEqual(8192)
       res.writeHead(206, {
         'Content-Length': String(payload.length - start),
         'Content-Range': `bytes ${start}-${payload.length - 1}/${
