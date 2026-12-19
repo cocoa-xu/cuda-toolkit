@@ -218,6 +218,7 @@ const platform_1 = __nccwpck_require__(9238);
 const windows_x86_64_links_1 = __nccwpck_require__(4892);
 const fs_1 = __importDefault(__nccwpck_require__(7147));
 const get_links_1 = __nccwpck_require__(1451);
+const resumable_download_1 = __nccwpck_require__(2816);
 // Download helper which returns the installer executable and caches it for next runs
 function download(toolkit, method, arch, useGitHubCache, mirror) {
     return __awaiter(this, void 0, void 0, function* () {
@@ -368,8 +369,8 @@ function fromCacheOrDownload(toolName, toolkit, method, cacheKey, useGitHubCache
             }
             const destFileName = `${toolId}_${version_string}.${fileExtension}`;
             core.info(`Package URL for ${downloadType}=${downloadURL} destFileName=${destFileName}`);
-            // Download executable
-            const downloadPath = yield tc.downloadTool(downloadURL.toString(), destFileName);
+            // Download executable with HTTP Range resume and exponential backoff
+            const downloadPath = yield (0, resumable_download_1.downloadWithResume)(downloadURL.toString(), destFileName);
             core.info(`Downloaded to ${downloadPath}`);
             // Copy file to GitHub cachePath
             core.info(`Copying ${destFileName} to ${cachePath}`);
@@ -4522,6 +4523,545 @@ function getRelease() {
     });
 }
 exports.getRelease = getRelease;
+
+
+/***/ }),
+
+/***/ 2816:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || function (mod) {
+    if (mod && mod.__esModule) return mod;
+    var result = {};
+    if (mod != null) for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
+    __setModuleDefault(result, mod);
+    return result;
+};
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.downloadWithResume = exports.computeBackoffMs = exports.pickIfRangeValidator = exports.parseRetryAfterMs = exports.parseUnsatisfiedRangeTotal = exports.parseContentRange = exports.formatBytes = void 0;
+const core = __importStar(__nccwpck_require__(2186));
+const fs_1 = __importDefault(__nccwpck_require__(7147));
+const http_1 = __importDefault(__nccwpck_require__(3685));
+const https_1 = __importDefault(__nccwpck_require__(5687));
+const path_1 = __importDefault(__nccwpck_require__(1017));
+const url_1 = __nccwpck_require__(7310);
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 8;
+const DEFAULT_MAX_TOTAL_ATTEMPTS = 32;
+const DEFAULT_INITIAL_BACKOFF_MS = 2000;
+const DEFAULT_MAX_BACKOFF_MS = 60000;
+const DEFAULT_RESUME_DELAY_MS = 1000;
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 60000;
+const DEFAULT_MAX_REDIRECTS = 10;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const RETRYABLE_HTTP_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
+function defaultSleep(ms) {
+    return __awaiter(this, void 0, void 0, function* () {
+        yield new Promise(resolve => setTimeout(resolve, ms));
+    });
+}
+function formatBytes(bytes) {
+    if (bytes < 1024) {
+        return `${bytes} B`;
+    }
+    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+    let value = bytes / 1024;
+    let unitIndex = 0;
+    while (value >= 1024 && unitIndex < units.length - 1) {
+        value /= 1024;
+        unitIndex += 1;
+    }
+    return `${value.toFixed(2)} ${units[unitIndex]}`;
+}
+exports.formatBytes = formatBytes;
+function parseContentRange(header) {
+    if (!header) {
+        return undefined;
+    }
+    const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim());
+    if (!match) {
+        return undefined;
+    }
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const total = match[3] === '*' ? undefined : Number(match[3]);
+    if (!Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start > end ||
+        (total !== undefined && (!Number.isSafeInteger(total) || end >= total))) {
+        return undefined;
+    }
+    return { start, end, total };
+}
+exports.parseContentRange = parseContentRange;
+function parseUnsatisfiedRangeTotal(header) {
+    if (!header) {
+        return undefined;
+    }
+    const match = /^bytes\s+\*\/(\d+)$/i.exec(header.trim());
+    if (!match) {
+        return undefined;
+    }
+    const total = Number(match[1]);
+    return Number.isSafeInteger(total) ? total : undefined;
+}
+exports.parseUnsatisfiedRangeTotal = parseUnsatisfiedRangeTotal;
+function parseRetryAfterMs(header, nowMs = Date.now()) {
+    const raw = Array.isArray(header) ? header[0] : header;
+    if (!raw) {
+        return undefined;
+    }
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+        return Number(trimmed) * 1000;
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+        return Math.max(0, parsedDate - nowMs);
+    }
+    return undefined;
+}
+exports.parseRetryAfterMs = parseRetryAfterMs;
+function pickIfRangeValidator(etag, lastModified) {
+    var _a, _b;
+    const rawEtag = (_a = (Array.isArray(etag) ? etag[0] : etag)) === null || _a === void 0 ? void 0 : _a.trim();
+    // RFC 9110: weak ETags (W/"...") are not valid in If-Range.
+    if (rawEtag && !rawEtag.startsWith('W/') && !rawEtag.startsWith('w/')) {
+        return rawEtag;
+    }
+    const rawLastModified = (_b = (Array.isArray(lastModified) ? lastModified[0] : lastModified)) === null || _b === void 0 ? void 0 : _b.trim();
+    return rawLastModified || undefined;
+}
+exports.pickIfRangeValidator = pickIfRangeValidator;
+function computeBackoffMs(consecutiveFailures, initialBackoffMs, maxBackoffMs, retryAfterMs, random = Math.random) {
+    const exponent = Math.max(0, consecutiveFailures - 1);
+    const base = Math.min(maxBackoffMs, initialBackoffMs * Math.pow(2, exponent));
+    const jitterFactor = 0.75 + 0.5 * random();
+    let delay = Math.round(base * jitterFactor);
+    if (retryAfterMs !== undefined) {
+        delay = Math.max(delay, retryAfterMs);
+    }
+    return Math.max(0, Math.min(maxBackoffMs, delay));
+}
+exports.computeBackoffMs = computeBackoffMs;
+function safeUnlink(filePath) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            yield fs_1.default.promises.unlink(filePath);
+        }
+        catch (error) {
+            const err = error;
+            if (err.code !== 'ENOENT') {
+                throw error;
+            }
+        }
+    });
+}
+function getFileSize(filePath) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            const stat = yield fs_1.default.promises.stat(filePath);
+            return stat.size;
+        }
+        catch (error) {
+            const err = error;
+            if (err.code === 'ENOENT') {
+                return 0;
+            }
+            throw error;
+        }
+    });
+}
+function closeWriteStream(stream) {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (stream.closed) {
+            return;
+        }
+        yield new Promise(resolve => {
+            const onDone = () => {
+                stream.removeListener('close', onDone);
+                stream.removeListener('error', onDone);
+                resolve();
+            };
+            stream.once('close', onDone);
+            stream.once('error', onDone);
+            if (!stream.writableEnded) {
+                stream.end();
+            }
+        });
+    });
+}
+function requestWithRedirects(initialUrl, headers, inactivityTimeoutMs, maxRedirects) {
+    var _a;
+    return __awaiter(this, void 0, void 0, function* () {
+        let currentUrl = initialUrl;
+        for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
+            const { request, response } = yield new Promise((resolve, reject) => {
+                let settled = false;
+                const parsedUrl = new url_1.URL(currentUrl);
+                const client = parsedUrl.protocol === 'https:' ? https_1.default : http_1.default;
+                const req = client.get(parsedUrl, { headers }, res => {
+                    clearTimeout(timer);
+                    if (!settled) {
+                        settled = true;
+                        resolve({ request: req, response: res });
+                    }
+                });
+                const timer = setTimeout(() => {
+                    const timeoutErr = new Error(`Request timed out after ${inactivityTimeoutMs}ms waiting for response headers`);
+                    req.destroy(timeoutErr);
+                }, inactivityTimeoutMs);
+                req.once('error', err => {
+                    clearTimeout(timer);
+                    if (!settled) {
+                        settled = true;
+                        reject(err);
+                    }
+                });
+            });
+            const status = (_a = response.statusCode) !== null && _a !== void 0 ? _a : 0;
+            const location = response.headers.location;
+            if (REDIRECT_STATUS_CODES.has(status) && location) {
+                response.resume();
+                if (redirects === maxRedirects) {
+                    throw new Error(`Too many redirects (max ${maxRedirects})`);
+                }
+                currentUrl = new url_1.URL(location, currentUrl).toString();
+                continue;
+            }
+            return { request, response };
+        }
+        throw new Error(`Too many redirects (max ${maxRedirects})`);
+    });
+}
+function runSingleAttempt(url, partPath, existingSize, expectedTotal, validator, inactivityTimeoutMs, maxRedirects) {
+    var _a, _b, _c, _d, _e;
+    return __awaiter(this, void 0, void 0, function* () {
+        const headers = {
+            'User-Agent': 'cuda-toolkit-action'
+        };
+        if (existingSize > 0) {
+            headers.Range = `bytes=${existingSize}-`;
+            if (validator) {
+                headers['If-Range'] = validator;
+            }
+        }
+        let request;
+        let response;
+        try {
+            const result = yield requestWithRedirects(url, headers, inactivityTimeoutMs, maxRedirects);
+            request = result.request;
+            response = result.response;
+        }
+        catch (error) {
+            return {
+                done: false,
+                resetPart: false,
+                bytesAdded: 0,
+                expectedTotal,
+                validator,
+                error: error instanceof Error ? error : new Error(String(error))
+            };
+        }
+        const status = (_a = response.statusCode) !== null && _a !== void 0 ? _a : 0;
+        const retryAfterMs = parseRetryAfterMs(response.headers['retry-after']);
+        if (status === 416) {
+            response.resume();
+            const total = parseUnsatisfiedRangeTotal(response.headers['content-range']);
+            if (total !== undefined && total === existingSize && existingSize > 0) {
+                return {
+                    done: true,
+                    resetPart: false,
+                    bytesAdded: 0,
+                    expectedTotal: total,
+                    validator
+                };
+            }
+            return {
+                done: false,
+                resetPart: true,
+                bytesAdded: 0,
+                expectedTotal: undefined,
+                validator: undefined,
+                error: new Error(`HTTP 416 Range Not Satisfiable at offset ${existingSize} (server range: ${(_b = response.headers['content-range']) !== null && _b !== void 0 ? _b : 'none'}); restarting from byte 0`)
+            };
+        }
+        if (status !== 200 && status !== 206) {
+            response.resume();
+            const err = new Error(`HTTP ${status} ${(_c = response.statusMessage) !== null && _c !== void 0 ? _c : ''}`.trim());
+            return {
+                done: false,
+                resetPart: false,
+                bytesAdded: 0,
+                expectedTotal,
+                validator,
+                error: err,
+                retryAfterMs,
+                nonRetryable: !RETRYABLE_HTTP_STATUS_CODES.has(status)
+            };
+        }
+        let appendMode = false;
+        let nextExpectedTotal = expectedTotal;
+        let nextValidator = (_d = pickIfRangeValidator(response.headers.etag, response.headers['last-modified'])) !== null && _d !== void 0 ? _d : validator;
+        if (status === 206) {
+            const parsedRange = parseContentRange(response.headers['content-range']);
+            if (!parsedRange ||
+                parsedRange.start !== existingSize ||
+                (parsedRange.total !== undefined &&
+                    expectedTotal !== undefined &&
+                    parsedRange.total !== expectedTotal)) {
+                response.resume();
+                return {
+                    done: false,
+                    resetPart: true,
+                    bytesAdded: 0,
+                    expectedTotal: undefined,
+                    validator: undefined,
+                    error: new Error(`Invalid or mismatched Content-Range (${(_e = response.headers['content-range']) !== null && _e !== void 0 ? _e : 'missing'}) for offset ${existingSize}; restarting from byte 0`)
+                };
+            }
+            appendMode = true;
+            if (parsedRange.total !== undefined) {
+                nextExpectedTotal = parsedRange.total;
+            }
+        }
+        else {
+            // 200 OK: full representation from byte 0
+            appendMode = false;
+            const contentLengthHeader = response.headers['content-length'];
+            const contentLength = contentLengthHeader
+                ? Number(contentLengthHeader)
+                : undefined;
+            nextExpectedTotal =
+                contentLength !== undefined &&
+                    Number.isSafeInteger(contentLength) &&
+                    contentLength >= 0
+                    ? contentLength
+                    : undefined;
+            nextValidator = pickIfRangeValidator(response.headers.etag, response.headers['last-modified']);
+        }
+        const writeStream = fs_1.default.createWriteStream(partPath, {
+            flags: appendMode ? 'a' : 'w'
+        });
+        let streamError;
+        let responseComplete = false;
+        yield new Promise(resolve => {
+            let finished = false;
+            let inactivityTimer;
+            const clearInactivityTimer = () => {
+                if (inactivityTimer) {
+                    clearTimeout(inactivityTimer);
+                    inactivityTimer = undefined;
+                }
+            };
+            const resetInactivityTimer = () => {
+                clearInactivityTimer();
+                inactivityTimer = setTimeout(() => {
+                    const timeoutErr = new Error(`Download stalled (no data received for ${inactivityTimeoutMs}ms)`);
+                    streamError = streamError !== null && streamError !== void 0 ? streamError : timeoutErr;
+                    request.destroy(timeoutErr);
+                    response.destroy(timeoutErr);
+                }, inactivityTimeoutMs);
+            };
+            const finish = () => {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                clearInactivityTimer();
+                resolve();
+            };
+            resetInactivityTimer();
+            response.on('data', () => {
+                resetInactivityTimer();
+            });
+            response.once('error', err => {
+                streamError = streamError !== null && streamError !== void 0 ? streamError : err;
+                response.unpipe(writeStream);
+                finish();
+            });
+            request.once('error', err => {
+                streamError = streamError !== null && streamError !== void 0 ? streamError : err;
+                response.unpipe(writeStream);
+                finish();
+            });
+            response.once('aborted', () => {
+                streamError = streamError !== null && streamError !== void 0 ? streamError : new Error('Download aborted by server');
+                response.unpipe(writeStream);
+                finish();
+            });
+            response.once('end', () => {
+                responseComplete = response.complete;
+                if (!responseComplete) {
+                    streamError =
+                        streamError !== null && streamError !== void 0 ? streamError : new Error('Connection closed before response ended');
+                }
+            });
+            response.once('close', () => {
+                if (!responseComplete && !response.complete) {
+                    streamError =
+                        streamError !== null && streamError !== void 0 ? streamError : new Error('Connection closed before response finished');
+                    response.unpipe(writeStream);
+                    finish();
+                }
+            });
+            writeStream.once('error', err => {
+                streamError = streamError !== null && streamError !== void 0 ? streamError : err;
+                request.destroy(err);
+                response.destroy(err);
+                finish();
+            });
+            writeStream.once('finish', () => {
+                finish();
+            });
+            response.pipe(writeStream);
+        });
+        yield closeWriteStream(writeStream);
+        const newSize = yield getFileSize(partPath);
+        const bytesAdded = Math.max(0, newSize - existingSize);
+        if (streamError) {
+            return {
+                done: false,
+                resetPart: false,
+                bytesAdded,
+                expectedTotal: nextExpectedTotal,
+                validator: nextValidator,
+                error: streamError
+            };
+        }
+        if (nextExpectedTotal !== undefined) {
+            if (newSize < nextExpectedTotal) {
+                return {
+                    done: false,
+                    resetPart: false,
+                    bytesAdded,
+                    expectedTotal: nextExpectedTotal,
+                    validator: nextValidator,
+                    error: new Error(`Incomplete download: received ${newSize} of ${nextExpectedTotal} bytes`)
+                };
+            }
+            if (newSize > nextExpectedTotal) {
+                return {
+                    done: false,
+                    resetPart: true,
+                    bytesAdded: 0,
+                    expectedTotal: undefined,
+                    validator: undefined,
+                    error: new Error(`Downloaded size (${newSize}) exceeded Content-Length (${nextExpectedTotal}); restarting from byte 0`)
+                };
+            }
+        }
+        return {
+            done: true,
+            resetPart: false,
+            bytesAdded,
+            expectedTotal: nextExpectedTotal,
+            validator: nextValidator
+        };
+    });
+}
+function downloadWithResume(url, destPath, options = {}) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+    return __awaiter(this, void 0, void 0, function* () {
+        const maxConsecutiveFailures = (_a = options.maxConsecutiveFailures) !== null && _a !== void 0 ? _a : DEFAULT_MAX_CONSECUTIVE_FAILURES;
+        const maxTotalAttempts = (_b = options.maxTotalAttempts) !== null && _b !== void 0 ? _b : DEFAULT_MAX_TOTAL_ATTEMPTS;
+        const initialBackoffMs = (_c = options.initialBackoffMs) !== null && _c !== void 0 ? _c : DEFAULT_INITIAL_BACKOFF_MS;
+        const maxBackoffMs = (_d = options.maxBackoffMs) !== null && _d !== void 0 ? _d : DEFAULT_MAX_BACKOFF_MS;
+        const resumeDelayMs = (_e = options.resumeDelayMs) !== null && _e !== void 0 ? _e : DEFAULT_RESUME_DELAY_MS;
+        const inactivityTimeoutMs = (_f = options.inactivityTimeoutMs) !== null && _f !== void 0 ? _f : DEFAULT_INACTIVITY_TIMEOUT_MS;
+        const maxRedirects = (_g = options.maxRedirects) !== null && _g !== void 0 ? _g : DEFAULT_MAX_REDIRECTS;
+        const sleep = (_h = options.sleep) !== null && _h !== void 0 ? _h : defaultSleep;
+        const random = (_j = options.random) !== null && _j !== void 0 ? _j : Math.random;
+        const resolvedDest = path_1.default.resolve(destPath);
+        const partPath = `${resolvedDest}.part`;
+        yield fs_1.default.promises.mkdir(path_1.default.dirname(resolvedDest), { recursive: true });
+        yield safeUnlink(partPath);
+        let expectedTotal;
+        let validator;
+        let consecutiveFailures = 0;
+        let lastError = new Error('Download failed');
+        for (let attempt = 1; attempt <= maxTotalAttempts; attempt += 1) {
+            const existingSize = yield getFileSize(partPath);
+            if (existingSize > 0) {
+                const progressText = expectedTotal !== undefined && expectedTotal > 0
+                    ? `${formatBytes(existingSize)} / ${formatBytes(expectedTotal)} (${((existingSize / expectedTotal) *
+                        100).toFixed(1)}%)`
+                    : formatBytes(existingSize);
+                core.info(`Resuming download (attempt ${attempt}/${maxTotalAttempts}) at ${progressText}`);
+            }
+            const result = yield runSingleAttempt(url, partPath, existingSize, expectedTotal, validator, inactivityTimeoutMs, maxRedirects);
+            if (result.done) {
+                yield safeUnlink(resolvedDest);
+                yield fs_1.default.promises.rename(partPath, resolvedDest);
+                return resolvedDest;
+            }
+            lastError = (_k = result.error) !== null && _k !== void 0 ? _k : new Error('Download interrupted');
+            if (result.nonRetryable) {
+                yield safeUnlink(partPath);
+                throw lastError;
+            }
+            if (result.resetPart) {
+                yield safeUnlink(partPath);
+                expectedTotal = undefined;
+                validator = undefined;
+            }
+            else {
+                expectedTotal = result.expectedTotal;
+                validator = result.validator;
+            }
+            const madeProgress = !result.resetPart && result.bytesAdded > 0;
+            if (madeProgress) {
+                consecutiveFailures = 0;
+            }
+            else {
+                consecutiveFailures += 1;
+            }
+            if (consecutiveFailures >= maxConsecutiveFailures ||
+                attempt >= maxTotalAttempts) {
+                yield safeUnlink(partPath);
+                throw new Error(`Failed to download ${url} after ${attempt} attempt(s) (${consecutiveFailures} consecutive failure(s)): ${lastError.message}`);
+            }
+            const delayMs = madeProgress
+                ? Math.round(resumeDelayMs * (0.75 + 0.5 * random()))
+                : computeBackoffMs(consecutiveFailures, initialBackoffMs, maxBackoffMs, result.retryAfterMs, random);
+            const currentSize = yield getFileSize(partPath);
+            core.warning(`Download interrupted on attempt ${attempt}/${maxTotalAttempts} (${lastError.message}); ${formatBytes(currentSize)} saved, retrying in ${(delayMs / 1000).toFixed(1)}s`);
+            yield sleep(delayMs);
+        }
+        yield safeUnlink(partPath);
+        throw lastError;
+    });
+}
+exports.downloadWithResume = downloadWithResume;
 
 
 /***/ }),

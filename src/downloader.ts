@@ -9,6 +9,7 @@ import {Method} from './method'
 import {WindowsLinks} from './links/windows-x86_64-links'
 import fs from 'fs'
 import {getLinks} from './links/get-links'
+import {downloadWithResume} from './resumable-download'
 
 // Download helper which returns the installer executable and caches it for next runs
 export async function download(
@@ -216,8 +217,8 @@ async function fromCacheOrDownload(
     core.info(
       `Package URL for ${downloadType}=${downloadURL} destFileName=${destFileName}`
     )
-    // Download executable
-    const downloadPath: string = await tc.downloadTool(
+    // Download executable with HTTP Range resume and exponential backoff
+    const downloadPath: string = await downloadWithResume(
       downloadURL.toString(),
       destFileName
     )
